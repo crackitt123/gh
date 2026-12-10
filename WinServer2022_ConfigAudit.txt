@@ -1,0 +1,222 @@
+<#
+.SYNOPSIS
+    Windows Server 2022 Configuration Audit Script (offline, built-in tools only)
+.DESCRIPTION
+    Collects system, security, network, user, service, policy and hardening settings.
+    Output: C:\ConfigAudit\<HOSTNAME>_<DATE>\ plus a .zip of the same folder.
+.USAGE
+    1. Copy this file to the server (USB / RDP clipboard / file share).
+    2. Open PowerShell as Administrator.
+    3. Run:
+         Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+         .\WinServer2022_ConfigAudit.ps1
+#>
+
+#Requires -RunAsAdministrator
+
+$ErrorActionPreference = 'SilentlyContinue'
+$Host_   = $env:COMPUTERNAME
+$Stamp   = Get-Date -Format 'yyyyMMdd_HHmmss'
+$OutDir  = "C:\ConfigAudit\${Host_}_$Stamp"
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$Log     = "$OutDir\_audit_log.txt"
+
+function Run-Section {
+    param([string]$Name, [scriptblock]$Code)
+    Write-Host "[*] $Name" -ForegroundColor Cyan
+    try   { & $Code; Add-Content $Log "[OK]   $Name" }
+    catch { Add-Content $Log "[FAIL] $Name : $($_.Exception.Message)"
+            Write-Host "    Failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+function Save-Csv($Data, $File) { $Data | Export-Csv "$OutDir\$File" -NoTypeInformation -Encoding UTF8 }
+function Save-Txt($Data, $File) { $Data | Out-File "$OutDir\$File" -Encoding UTF8 -Width 4096 }
+
+Write-Host "`n=== Config Audit started on $Host_ ===`n" -ForegroundColor Green
+
+# ---------------- 1. SYSTEM INFORMATION ----------------
+Run-Section 'System info' {
+    Save-Txt (systeminfo) '01_systeminfo.txt'
+    Save-Txt (Get-ComputerInfo) '01_computerinfo.txt'
+    Save-Csv (Get-CimInstance Win32_OperatingSystem |
+        Select CSName,Caption,Version,BuildNumber,OSArchitecture,InstallDate,LastBootUpTime) '01_os.csv'
+    Save-Csv (Get-CimInstance Win32_BIOS | Select Manufacturer,SMBIOSBIOSVersion,SerialNumber,ReleaseDate) '01_bios.csv'
+    Save-Csv (Get-CimInstance Win32_LogicalDisk |
+        Select DeviceID,VolumeName,FileSystem,@{n='SizeGB';e={[math]::Round($_.Size/1GB,2)}},
+               @{n='FreeGB';e={[math]::Round($_.FreeSpace/1GB,2)}}) '01_disks.csv'
+}
+
+# ---------------- 2. PATCHES & SOFTWARE ----------------
+Run-Section 'Installed hotfixes' {
+    Save-Csv (Get-HotFix | Select HotFixID,Description,InstalledBy,InstalledOn | Sort InstalledOn -Desc) '02_hotfixes.csv'
+}
+Run-Section 'Installed software' {
+    $paths = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    Save-Csv (Get-ItemProperty $paths | Where DisplayName |
+        Select DisplayName,DisplayVersion,Publisher,InstallDate | Sort DisplayName) '02_software.csv'
+}
+Run-Section 'Roles & features' {
+    Save-Csv (Get-WindowsFeature | Where Installed | Select Name,DisplayName,FeatureType) '02_roles_features.csv'
+}
+
+# ---------------- 3. USERS, GROUPS, PASSWORD POLICY ----------------
+Run-Section 'Local users' {
+    Save-Csv (Get-LocalUser | Select Name,Enabled,PasswordRequired,PasswordExpires,
+        PasswordLastSet,LastLogon,UserMayChangePassword,Description) '03_local_users.csv'
+}
+Run-Section 'Local group membership' {
+    $rows = foreach ($g in Get-LocalGroup) {
+        foreach ($m in (Get-LocalGroupMember $g -ErrorAction SilentlyContinue)) {
+            [pscustomobject]@{Group=$g.Name; Member=$m.Name; Type=$m.ObjectClass; Source=$m.PrincipalSource}
+        }
+    }
+    Save-Csv $rows '03_group_members.csv'
+}
+Run-Section 'Password & lockout policy' {
+    Save-Txt (net accounts) '03_net_accounts.txt'
+}
+
+# ---------------- 4. SECURITY POLICY & AUDIT POLICY ----------------
+Run-Section 'Local security policy (secedit)' {
+    secedit /export /cfg "$OutDir\04_secpol.inf" /areas SECURITYPOLICY USER_RIGHTS | Out-Null
+}
+Run-Section 'Advanced audit policy' {
+    Save-Txt (auditpol /get /category:*) '04_auditpol.txt'
+    auditpol /backup /file:"$OutDir\04_auditpol_backup.csv" | Out-Null
+}
+Run-Section 'Group Policy result' {
+    gpresult /h "$OutDir\04_gpresult.html" /f | Out-Null
+    Save-Txt (gpresult /r /scope computer) '04_gpresult_computer.txt'
+}
+
+# ---------------- 5. HARDENING REGISTRY SETTINGS ----------------
+Run-Section 'Hardening registry checks' {
+    $checks = @(
+        @('UAC EnableLUA',                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','EnableLUA'),
+        @('UAC ConsentPromptAdmin',        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','ConsentPromptBehaviorAdmin'),
+        @('RDP Disabled (1=off)',          'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server','fDenyTSConnections'),
+        @('RDP NLA Required',              'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp','UserAuthentication'),
+        @('RDP Port',                      'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp','PortNumber'),
+        @('LM Compatibility Level',        'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','LmCompatibilityLevel'),
+        @('NoLMHash',                      'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','NoLMHash'),
+        @('RestrictAnonymous',             'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','RestrictAnonymous'),
+        @('LSA RunAsPPL',                  'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','RunAsPPL'),
+        @('WDigest UseLogonCredential',    'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest','UseLogonCredential'),
+        @('SMB Server Signing Required',   'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters','RequireSecuritySignature'),
+        @('SMB Client Signing Required',   'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters','RequireSecuritySignature'),
+        @('AutoRun NoDriveTypeAutoRun',    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer','NoDriveTypeAutoRun'),
+        @('Cached Logons Count',           'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon','CachedLogonsCount'),
+        @('Legal Notice Caption',          'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','LegalNoticeCaption'),
+        @('Screen Saver Timeout (policy)', 'HKCU:\Software\Policies\Microsoft\Windows\Control Panel\Desktop','ScreenSaveTimeOut'),
+        @('WinRM AllowUnencrypted',        'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service','AllowUnencrypted'),
+        @('PS ScriptBlock Logging',        'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging','EnableScriptBlockLogging')
+    )
+    $rows = foreach ($c in $checks) {
+        $v = (Get-ItemProperty -Path $c[1] -Name $c[2] -ErrorAction SilentlyContinue).($c[2])
+        [pscustomobject]@{Setting=$c[0]; Path=$c[1]; Name=$c[2]; Value= if ($null -eq $v) {'<Not Set>'} else {$v}}
+    }
+    Save-Csv $rows '05_hardening_registry.csv'
+}
+Run-Section 'TLS/SSL protocols' {
+    $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols'
+    $rows = foreach ($p in 'SSL 2.0','SSL 3.0','TLS 1.0','TLS 1.1','TLS 1.2','TLS 1.3') {
+        foreach ($side in 'Server','Client') {
+            $k = Get-ItemProperty "$base\$p\$side" -ErrorAction SilentlyContinue
+            [pscustomobject]@{Protocol=$p; Side=$side
+                Enabled= if ($k -and $null -ne $k.Enabled) {$k.Enabled} else {'<OS Default>'}
+                DisabledByDefault= if ($k -and $null -ne $k.DisabledByDefault) {$k.DisabledByDefault} else {'<OS Default>'}}
+        }
+    }
+    Save-Csv $rows '05_tls_protocols.csv'
+}
+Run-Section 'SMB configuration' {
+    Save-Txt (Get-SmbServerConfiguration | Format-List *) '05_smb_server_config.txt'
+    Save-Txt (Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol | Format-List) '05_smb1_feature.txt'
+}
+
+# ---------------- 6. SERVICES, TASKS, STARTUP ----------------
+Run-Section 'Services' {
+    Save-Csv (Get-CimInstance Win32_Service |
+        Select Name,DisplayName,State,StartMode,StartName,PathName | Sort Name) '06_services.csv'
+}
+Run-Section 'Scheduled tasks' {
+    $rows = Get-ScheduledTask | ForEach-Object {
+        [pscustomobject]@{TaskPath=$_.TaskPath; TaskName=$_.TaskName; State=$_.State
+            RunAs=$_.Principal.UserId; RunLevel=$_.Principal.RunLevel
+            Action=($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' | '}
+    }
+    Save-Csv $rows '06_scheduled_tasks.csv'
+}
+Run-Section 'Startup programs' {
+    Save-Csv (Get-CimInstance Win32_StartupCommand | Select Name,Command,Location,User) '06_startup.csv'
+}
+Run-Section 'Running processes' {
+    Save-Csv (Get-Process -IncludeUserName | Select Name,Id,UserName,Path,StartTime) '06_processes.csv'
+}
+
+# ---------------- 7. NETWORK ----------------
+Run-Section 'Network configuration' {
+    Save-Txt (ipconfig /all) '07_ipconfig.txt'
+    Save-Csv (Get-NetIPAddress | Select InterfaceAlias,AddressFamily,IPAddress,PrefixLength) '07_ip_addresses.csv'
+    Save-Csv (Get-DnsClientServerAddress | Select InterfaceAlias,AddressFamily,@{n='DNS';e={$_.ServerAddresses -join ','}}) '07_dns.csv'
+    Save-Txt (route print) '07_routes.txt'
+    Save-Csv (Get-NetAdapterBinding | Select Name,DisplayName,ComponentID,Enabled) '07_adapter_bindings.csv'
+}
+Run-Section 'Listening ports' {
+    $rows = Get-NetTCPConnection -State Listen | ForEach-Object {
+        [pscustomobject]@{LocalAddress=$_.LocalAddress; LocalPort=$_.LocalPort; PID=$_.OwningProcess
+            Process=(Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).Name}
+    } | Sort LocalPort
+    Save-Csv $rows '07_listening_tcp.csv'
+    Save-Csv (Get-NetUDPEndpoint | Select LocalAddress,LocalPort,OwningProcess | Sort LocalPort) '07_listening_udp.csv'
+}
+Run-Section 'Network shares' {
+    Save-Csv (Get-SmbShare | Select Name,Path,Description,FolderEnumerationMode) '07_shares.csv'
+    $rows = foreach ($s in Get-SmbShare) {
+        Get-SmbShareAccess -Name $s.Name | Select Name,AccountName,AccessControlType,AccessRight
+    }
+    Save-Csv $rows '07_share_permissions.csv'
+}
+Run-Section 'Time sync (NTP)' {
+    Save-Txt (w32tm /query /status) '07_ntp_status.txt'
+    Save-Txt (w32tm /query /configuration) '07_ntp_config.txt'
+}
+
+# ---------------- 8. FIREWALL ----------------
+Run-Section 'Firewall profiles' {
+    Save-Csv (Get-NetFirewallProfile | Select Name,Enabled,DefaultInboundAction,DefaultOutboundAction,
+        LogAllowed,LogBlocked,LogFileName,LogMaxSizeKilobytes) '08_firewall_profiles.csv'
+}
+Run-Section 'Firewall rules (enabled)' {
+    $rows = Get-NetFirewallRule -Enabled True | ForEach-Object {
+        $pf = $_ | Get-NetFirewallPortFilter
+        $af = $_ | Get-NetFirewallAddressFilter
+        [pscustomobject]@{Name=$_.DisplayName; Direction=$_.Direction; Action=$_.Action; Profile=$_.Profile
+            Protocol=$pf.Protocol; LocalPort=($pf.LocalPort -join ','); RemoteAddress=($af.RemoteAddress -join ',')}
+    }
+    Save-Csv $rows '08_firewall_rules.csv'
+}
+
+# ---------------- 9. DEFENDER, BITLOCKER, LOGGING ----------------
+Run-Section 'Windows Defender' {
+    Save-Txt (Get-MpComputerStatus | Format-List *) '09_defender_status.txt'
+    Save-Txt (Get-MpPreference | Format-List *) '09_defender_prefs.txt'
+}
+Run-Section 'BitLocker' {
+    Save-Txt (manage-bde -status) '09_bitlocker.txt'
+}
+Run-Section 'Event log settings' {
+    Save-Csv (Get-WinEvent -ListLog Application,System,Security,'Windows PowerShell' |
+        Select LogName,IsEnabled,LogMode,@{n='MaxSizeMB';e={[math]::Round($_.MaximumSizeInBytes/1MB)}},RecordCount) '09_eventlog_settings.csv'
+}
+Run-Section 'PowerShell settings' {
+    Save-Txt (Get-ExecutionPolicy -List) '09_ps_execution_policy.txt'
+    Save-Txt ($PSVersionTable | Out-String) '09_ps_version.txt'
+}
+
+# ---------------- PACKAGE ----------------
+Compress-Archive -Path "$OutDir\*" -DestinationPath "$OutDir.zip" -Force
+Write-Host "`n=== Audit complete ===" -ForegroundColor Green
+Write-Host "Folder : $OutDir"
+Write-Host "Zip    : $OutDir.zip"
+Write-Host "Check _audit_log.txt for any sections that failed.`n"
